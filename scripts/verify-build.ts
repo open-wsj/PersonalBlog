@@ -26,6 +26,34 @@ function walk(directory: string): string[] {
     );
 }
 
+const siteConfig = parseYaml(await Bun.file(path.join(root, "stalux/config/site.yml")).text()) as {
+    url?: string;
+    canonical?: string;
+};
+const siteUrl = (siteConfig.canonical ?? siteConfig.url ?? "").replace(/\/+$/u, "");
+
+const postIndex = JSON.parse(await read("api/posts.json")) as Array<{
+    abbrlink: string;
+    url: string;
+    desc?: string;
+}>;
+
+const postHtmlPath = (url: string): string => `${url.replace(/^\//u, "")}index.html`;
+
+/**
+ * 按内容特征挑一篇真实文章作为校验样本。
+ * 主题自带的演示文章不一定存在，找不到时返回 undefined，由调用方跳过对应断言。
+ */
+async function findPostMatching(
+    predicate: (html: string) => boolean,
+): Promise<{ url: string; html: string } | undefined> {
+    for (const post of postIndex) {
+        const html = await read(postHtmlPath(post.url));
+        if (predicate(html)) return { url: post.url, html };
+    }
+    return undefined;
+}
+
 function verifyJsonLd(html: string, route: string): void {
     const blocks = [
         ...html.matchAll(/<script[^>]+type="application\/ld\+json"[^>]*>([\s\S]*?)<\/script>/gu),
@@ -42,57 +70,76 @@ function verifyJsonLd(html: string, route: string): void {
     }
 }
 
-// Parse the rendered Markdown fixture so a renderer upgrade cannot silently
-// reintroduce a white canvas on the dark theme or drop a diagram.
-const mermaidFixture = parse(await read("posts/2cb4f19c/index.html"));
-const mermaidSvgs: DefaultTreeAdapterMap["element"][] = [];
-function collectMermaidSvgs(node: DefaultTreeAdapterMap["node"]): void {
-    if (
-        "tagName" in node &&
-        node.tagName === "svg" &&
-        node.attrs.some((attr) => attr.name === "id" && attr.value.startsWith("satteri-mermaid-"))
-    ) {
-        mermaidSvgs.push(node);
+// Parse a rendered post containing Mermaid so a renderer upgrade cannot silently
+// reintroduce a white canvas on the dark theme or drop a diagram. When the
+// content has no Mermaid diagrams, skip the check instead of failing the build.
+const mermaidPost = await findPostMatching((html) => html.includes("satteri-mermaid-"));
+if (mermaidPost) {
+    const mermaidFixture = parse(mermaidPost.html);
+    const mermaidSvgs: DefaultTreeAdapterMap["element"][] = [];
+    function collectMermaidSvgs(node: DefaultTreeAdapterMap["node"]): void {
+        if (
+            "tagName" in node &&
+            node.tagName === "svg" &&
+            node.attrs.some(
+                (attr) => attr.name === "id" && attr.value.startsWith("satteri-mermaid-"),
+            )
+        ) {
+            mermaidSvgs.push(node);
+        }
+        if ("childNodes" in node) for (const child of node.childNodes) collectMermaidSvgs(child);
     }
-    if ("childNodes" in node) for (const child of node.childNodes) collectMermaidSvgs(child);
-}
-collectMermaidSvgs(mermaidFixture);
-assert(mermaidSvgs.length === 5, "Markdown fixture must contain five native Mermaid SVGs");
-const mermaidIds = new Set<string>();
-for (const svg of mermaidSvgs) {
-    const attr = (name: string) =>
-        svg.attrs.find((item) => item.name.toLowerCase() === name)?.value ?? "";
-    const id = attr("id");
-    assert(!mermaidIds.has(id), "Mermaid SVG root IDs must be distinct");
-    mermaidIds.add(id);
-    const bounds = attr("viewbox").split(/\s+/u).map(Number);
+    collectMermaidSvgs(mermaidFixture);
     assert(
-        bounds.length === 4 &&
-            bounds.every(Number.isFinite) &&
-            (bounds[2] ?? 0) > 0 &&
-            (bounds[3] ?? 0) > 0,
-        "Mermaid SVG viewBox must have finite positive dimensions",
+        mermaidSvgs.length > 0,
+        `${mermaidPost.url} was selected for Mermaid checks but has no native Mermaid SVGs`,
     );
-    assert(
-        /background-color:\s*transparent(?:;|$)/u.test(attr("style")),
-        "Default dark Mermaid diagrams must retain a transparent canvas",
-    );
+    const mermaidIds = new Set<string>();
+    for (const svg of mermaidSvgs) {
+        const attr = (name: string) =>
+            svg.attrs.find((item) => item.name.toLowerCase() === name)?.value ?? "";
+        const id = attr("id");
+        assert(!mermaidIds.has(id), "Mermaid SVG root IDs must be distinct");
+        mermaidIds.add(id);
+        const bounds = attr("viewbox").split(/\s+/u).map(Number);
+        assert(
+            bounds.length === 4 &&
+                bounds.every(Number.isFinite) &&
+                (bounds[2] ?? 0) > 0 &&
+                (bounds[3] ?? 0) > 0,
+            "Mermaid SVG viewBox must have finite positive dimensions",
+        );
+        assert(
+            /background-color:\s*transparent(?:;|$)/u.test(attr("style")),
+            "Default dark Mermaid diagrams must retain a transparent canvas",
+        );
+    }
+} else {
+    console.info("[verify-build] no Mermaid diagrams in content, skipping Mermaid SVG checks");
 }
 
 const cssClass = (name: string) => styleNames.classes[name] ?? name;
 
+// 文章页样本改为从真实内容里挑一篇带代码块的文章，主题演示文章被删除时不会中断构建。
+const codePost = await findPostMatching((html) => html.includes('class="expressive-code"'));
+if (!codePost) {
+    console.info("[verify-build] no post with code blocks found, skipping article page checks");
+}
+
 const pages = {
     home: await read("index.html"),
     archives: await read("archives/index.html"),
-    post: await read("posts/a1b2c3d4/index.html"),
     tags: await read("tags/index.html"),
     categories: await read("categories/index.html"),
     notFound: await read("404.html"),
 };
+const postPage = codePost?.html;
+const pageEntries: Array<[string, string]> = Object.entries(pages);
+if (postPage) pageEntries.push(["post", postPage]);
 
 // The generated document must expose one Swup container and a live shell,
 // without silently reintroducing Astro's second navigation controller.
-for (const [route, html] of Object.entries(pages)) {
+for (const [route, html] of pageEntries) {
     let mains = 0;
     let backgrounds = 0;
     function verifyRouter(node: DefaultTreeAdapterMap["node"], inMain = false): void {
@@ -153,11 +200,13 @@ function verifyCodeStylePlacement(
     if ("childNodes" in node)
         for (const child of node.childNodes) verifyCodeStylePlacement(child, inHead, inCode);
 }
-verifyCodeStylePlacement(parse(pages.post));
-assert(
-    /<head[\s\S]*?href="[^"<>]*\/ec\.[^"<>]+\.css"[\s\S]*?<\/head>/u.test(pages.post),
-    "code fixture has no prepared EC stylesheet",
-);
+if (codePost) {
+    verifyCodeStylePlacement(parse(codePost.html));
+    assert(
+        /<head[\s\S]*?href="[^"<>]*\/ec\.[^"<>]+\.css"[\s\S]*?<\/head>/u.test(codePost.html),
+        `${codePost.url} has no prepared EC stylesheet`,
+    );
+}
 
 // The source template locks code blocks to dark-plus, including on light systems.
 let darkCodeBackgrounds = 0;
@@ -233,16 +282,18 @@ assert(
     "search CSS needs a no-script fallback",
 );
 
+assert(siteUrl, "stalux/config/site.yml is missing a site url");
 assert(
-    pages.home.includes('<link rel="canonical" href="https://stalux.needhelp.icu/">'),
+    pages.home.includes(`<link rel="canonical" href="${siteUrl}/">`),
     "home canonical is incorrect",
 );
-assert(
-    pages.post.includes(
-        '<link rel="canonical" href="https://stalux.needhelp.icu/posts/a1b2c3d4/">',
-    ),
-    "post canonical is incorrect",
-);
+if (codePost) {
+    const postCanonical = new URL(codePost.url, `${siteUrl}/`).href;
+    assert(
+        postPage?.includes(`<link rel="canonical" href="${postCanonical}">`),
+        "post canonical is incorrect",
+    );
+}
 assert(
     pages.tags.includes('type="text/markdown" title="Markdown source" href="/tags/index.md"'),
     "tags Markdown alternate does not match the registered route",
@@ -284,7 +335,7 @@ assert(
     ).test(initialStyles),
     "agent home summary is not visually hidden",
 );
-for (const [route, html] of Object.entries(pages)) verifyJsonLd(html, route);
+for (const [route, html] of pageEntries) verifyJsonLd(html, route);
 
 for (const file of walk(dist).filter((file) => file.endsWith(".html"))) {
     const html = await Bun.file(file).text();
@@ -305,10 +356,13 @@ for (const file of walk(dist).filter((file) => file.endsWith(".html"))) {
 
 const sitemap = await read("sitemap-0.xml");
 assert((await read("sitemap.xml")) === sitemap, "sitemap.xml must match the single sitemap output");
-assert(
-    sitemap.includes("/posts/0035a0ee.md</loc>"),
-    "sitemap is missing the generated Markdown post endpoint",
-);
+if (codePost) {
+    const markdownEndpoint = `${codePost.url.replace(/\/$/u, "")}.md`;
+    assert(
+        sitemap.includes(`${markdownEndpoint}</loc>`),
+        `sitemap is missing the generated Markdown post endpoint ${markdownEndpoint}`,
+    );
+}
 assert(
     !sitemap.includes("/about.md</loc>"),
     "sitemap contains a non-canonical Markdown page endpoint",
@@ -425,13 +479,8 @@ assert(
     "Static endpoints must not advertise fabricated rate-limit headers",
 );
 
-const postIndex = JSON.parse(await read("api/posts.json")) as Array<{
-    abbrlink: string;
-    url: string;
-    desc?: string;
-}>;
 for (const post of postIndex) {
-    const html = await read(`${post.url.replace(/^\//u, "")}index.html`);
+    const html = await read(postHtmlPath(post.url));
     const socialMeta = new Map<string, string>();
     function collectSocialMeta(node: DefaultTreeAdapterMap["node"]): void {
         if ("tagName" in node && node.tagName === "meta") {
@@ -508,13 +557,17 @@ for (const post of postIndex) {
 const siteOptions = parseYaml(await Bun.file(path.join(root, "stalux/config/site.yml")).text()) as {
     weather?: { enabled?: boolean };
 };
-for (const [route, html] of [
-    ["home", pages.home],
-    ["post", pages.post],
-] as const) {
+const weatherPages: Array<[string, string, number]> = [["home", pages.home, 1]];
+if (postPage) weatherPages.push(["post", postPage, 2]);
+for (const [route, html, count] of weatherPages) {
     assert(
         html.includes("data-stalux-weather") === Boolean(siteOptions.weather?.enabled),
         `${route} weather visibility must match site.weather.enabled`,
+    );
+    assert(
+        (html.match(/<section[^>]*data-stalux-weather/gu) ?? []).length ===
+            (siteOptions.weather?.enabled ? count : 0),
+        `${route} must have footer weather, plus sidebar weather only on articles`,
     );
 }
 
@@ -522,16 +575,6 @@ assert(
     !pages.home.slice(0, pages.home.indexOf("<footer")).includes("data-stalux-weather"),
     "Home weather must stay in the footer",
 );
-for (const [route, html, count] of [
-    ["home", pages.home, 1],
-    ["post", pages.post, 2],
-] as const) {
-    assert(
-        (html.match(/<section[^>]*data-stalux-weather/gu) ?? []).length ===
-            (siteOptions.weather?.enabled ? count : 0),
-        `${route} must have footer weather, plus sidebar weather only on articles`,
-    );
-}
 
 // Fonts are separately licensed; their notices must survive the production build.
 assert(
